@@ -1,6 +1,8 @@
 import { getEnviaConfig } from "./config"
 import { findOfficialStateCode } from "./queries"
 import { validateColombianAddress } from "./geocodes"
+import { hasDeclaredInsurance } from "../b2b-shipping-details"
+import { isShippingInsuranceMode, type ShippingInsuranceMode } from "../b2b-shipping-policy"
 
 export type EnviaPackageInput = {
   type?: "box" | "envelope" | "pallet"
@@ -32,6 +34,7 @@ export type EnviaDestinationInput = {
 
 export type QuoteShipmentInput = {
   carrier?: string
+  insuranceMode?: ShippingInsuranceMode
   destination: EnviaDestinationInput
   packages: EnviaPackageInput[]
 }
@@ -84,7 +87,10 @@ function ensurePositiveNumber(value: number, field: string) {
   }
 }
 
-function extractServicesFromCarrierResponse(raw: any, carrier: string) {
+function extractServicesFromCarrierResponse(
+  raw: any,
+  carrier: string
+): Record<string, unknown>[] {
   const rows = Array.isArray(raw)
     ? raw
     : Array.isArray(raw?.data)
@@ -186,15 +192,19 @@ async function resolveDestinationAddress(input: EnviaDestinationInput) {
 
     addressValidation = validation as Record<string, unknown>
 
+    if (!validation.ok) {
+      return { ok: false as const, error: "No fue posible validar el destino con Envía. Vuelve a validar el código postal.", addressValidation, stateLookup: null }
+    }
     if (validation.ok) {
       validatedCity = cleanString(validation.normalized.city || rawCity)
       validatedState = cleanString(validation.normalized.state || rawState)
       validatedPostalCode = normalizePostalCode(
         validation.normalized.postalCode || rawPostalCode
       )
-      validatedCityCode = normalizeDigits(
-        String(validation.normalized.cityCode || rawCityCode)
-      )
+      validatedCityCode = normalizeDigits(String(validation.normalized.cityCode || ""))
+      if (!validatedCityCode || (rawCityCode && rawCityCode !== validatedCityCode)) {
+        return { ok: false as const, error: "El municipio no coincide con el código postal validado.", addressValidation, stateLookup: null }
+      }
     }
   }
 
@@ -256,6 +266,7 @@ async function parseJsonSafe(response: Response) {
 
 async function quoteSingleCarrier(params: {
   carrier: string
+  insuranceMode: ShippingInsuranceMode
   packages: EnviaPackageInput[]
   originResolved: Awaited<ReturnType<typeof resolveOriginAddress>> & { ok: true }
   destinationResolved: Awaited<ReturnType<typeof resolveDestinationAddress>> & {
@@ -292,6 +303,13 @@ async function quoteSingleCarrier(params: {
       content: limitString(pkg.content, 60),
       amount: Number(pkg.amount || 1),
       declaredValue: Number(pkg.declaredValue),
+      // Solicitar la cobertura por el valor de ESTA caja, no de todo el pedido.
+      // Validado en la cuenta Movitec: insurance, no envia_insurance.
+      ...(params.insuranceMode === "insurance" ? {
+        additionalServices: [
+          { service: "insurance", data: { amount: Number(pkg.declaredValue) } },
+        ],
+      } : {}),
       weight: Number(pkg.weight),
       weightUnit: pkg.weightUnit || "KG",
       lengthUnit: pkg.lengthUnit || "CM",
@@ -301,6 +319,7 @@ async function quoteSingleCarrier(params: {
         height: Number(pkg.dimensions.height),
       },
     })),
+    settings: { currency: "COP" },
     shipment: {
       type: 1,
       carrier: cleanString(params.carrier).toLowerCase(),
@@ -319,9 +338,18 @@ async function quoteSingleCarrier(params: {
     })
 
     const data = await parseJsonSafe(response)
-    const services = extractServicesFromCarrierResponse(data, params.carrier)
+    const returnedServices = extractServicesFromCarrierResponse(data, params.carrier)
+    const expectedDeclaredValue = params.packages.reduce(
+      (sum, pkg) => sum + Number(pkg.declaredValue) * Number(pkg.amount || 1),
+      0
+    )
+    // Una respuesta HTTP 200 no garantiza que el seguro solicitado se aplico.
+    // No ofrecer una tarifa que omita la cobertura solicitada.
+    const services = returnedServices.filter((service) =>
+      params.insuranceMode === "sin_adicional" || hasDeclaredInsurance(service, expectedDeclaredValue)
+    )
 
-    if (!response.ok) {
+    if (!response.ok || data?.meta === "error") {
       return {
         carrier: params.carrier,
         ok: false,
@@ -341,7 +369,9 @@ async function quoteSingleCarrier(params: {
         carrier: params.carrier,
         ok: false,
         status: response.status,
-        error: "Envía respondió pero no devolvió tarifas para esta transportadora.",
+        error: returnedServices.length && params.insuranceMode === "insurance"
+          ? "Envía no confirmó el aseguramiento por el valor declarado completo."
+          : "Envía respondió pero no devolvió tarifas para esta transportadora.",
         payload,
         response: data,
         services: [],
@@ -381,11 +411,17 @@ async function quoteSingleCarrier(params: {
 }
 
 export async function quoteWithEnvia(input: QuoteShipmentInput) {
+  const insuranceMode = input.insuranceMode ?? "insurance"
+  if (!isShippingInsuranceMode(insuranceMode)) throw new Error("Modalidad de aseguramiento inválida.")
   if (!input.packages.length) {
     throw new Error("Debes enviar al menos un paquete")
   }
 
   for (const [index, pkg] of input.packages.entries()) {
+    const amount = pkg.amount ?? 1
+    if (!Number.isSafeInteger(amount) || amount !== 1) {
+      throw new Error("Cada caja debe cotizarse individualmente con amount: 1.")
+    }
     ensurePositiveNumber(pkg.weight, `packages[${index}].weight`)
     ensurePositiveNumber(
       pkg.dimensions.length,
@@ -430,7 +466,7 @@ export async function quoteWithEnvia(input: QuoteShipmentInput) {
   }
 
   const normalizedCarrier = cleanString(input.carrier || "")
-  
+
   const carriers = normalizedCarrier
     ? [normalizedCarrier]
     : ["servientrega", "interrapidisimo", "coordinadora", "deprisa", "tcc"]
@@ -439,6 +475,7 @@ export async function quoteWithEnvia(input: QuoteShipmentInput) {
     carriers.map((carrier) =>
       quoteSingleCarrier({
         carrier,
+        insuranceMode,
         packages: input.packages,
         originResolved,
         destinationResolved,

@@ -1,5 +1,7 @@
 import Medusa from "@medusajs/js-sdk"
 import { supabaseAdmin } from "./supabase-admin"
+import { verifyShippingQuote, sameShippingSelection } from "./b2b-shipping-server"
+import { buildShippingDetailsHtml, buildLegacyShippingHtml, type ShippingSelection } from "./b2b-shipping-details"
 
 const medusa = new Medusa({
   baseUrl: process.env.NEXT_PUBLIC_MEDUSA_BACKEND_URL!,
@@ -267,6 +269,9 @@ function buildWompiOrderEmailHtml(params: {
   totalFormatted: string
   deliveryMode: string
   shippingAddress: string
+  shippingSelection: ShippingSelection | null
+  legacyShippingHtml: string
+  internalShipping?: boolean
   summary: {
     total_pvp: number
     commercial_label: string
@@ -371,6 +376,8 @@ function buildWompiOrderEmailHtml(params: {
         <strong>Dirección / referencia:</strong>
         ${params.shippingAddress}
       </p>
+
+      ${params.shippingSelection ? buildShippingDetailsHtml(params.shippingSelection, params.internalShipping) : params.legacyShippingHtml}
 
       <h3 style="margin-top:24px;">
         Resumen financiero
@@ -1099,6 +1106,27 @@ export async function confirmWompiOrder(
         0
     )
 
+    const storedDelivery = intent.raw_json?.delivery
+    let shippingSelection: ShippingSelection | null = null
+    if (storedDelivery?.shipping_version === 1) {
+      if (storedDelivery.mode !== deliveryMode || Number(storedDelivery.selected_shipping_price) !== shippingCost) {
+        throw new Error("La entrega del carrito cambio despues de iniciar el pago Wompi. Requiere revision manual.")
+      }
+      // El snapshot se fijo antes del pago; no se comprueba caducidad despues de aprobarse.
+      if (deliveryMode === "nacional") {
+        shippingSelection = verifyShippingQuote(cart, {
+          ...metadata,
+          selected_shipping_quote: storedDelivery.shipping_quote,
+        }, shippingCost, false)
+        if (!sameShippingSelection(shippingSelection, storedDelivery.shipping_selection)) {
+          throw new Error("La seleccion logistica no coincide con el intento Wompi. Requiere revision manual.")
+        }
+      }
+    }
+    // Compatibilidad con pagos iniciados antes del nuevo sistema.
+    const legacyShippingLabel = storedDelivery?.selected_shipping_label || ""
+    const legacyShippingHtml = buildLegacyShippingHtml(deliveryMode, "No registrada por separado", legacyShippingLabel, shippingCost)
+
     const paymentFee = getNumber(
       metadata.checkout_payment_fee ??
         metadata.payment_fee_value ??
@@ -1448,11 +1476,9 @@ export async function confirmWompiOrder(
           cart?.shipping_address
             ?.postal_code || ""
         ),
-        shipping_label: String(
-          metadata
-            .selected_shipping_label ||
-            ""
-        ),
+        shipping_label: shippingSelection?.label || legacyShippingLabel || String(metadata.selected_shipping_label || ""),
+        shipping_selection: shippingSelection,
+        shipping_terms_acceptance: storedDelivery?.shipping_terms_acceptance || null,
       },
       items:
         orderItems,
@@ -1626,6 +1652,9 @@ export async function confirmWompiOrder(
           deliveryMode:
             deliveryLabel,
           shippingAddress,
+          shippingSelection,
+          legacyShippingHtml,
+          internalShipping: true,
           summary:
             summaryForEmail,
           items:
@@ -1662,6 +1691,8 @@ export async function confirmWompiOrder(
           deliveryMode:
             deliveryLabel,
           shippingAddress,
+          shippingSelection,
+          legacyShippingHtml,
           summary:
             summaryForEmail,
           items:

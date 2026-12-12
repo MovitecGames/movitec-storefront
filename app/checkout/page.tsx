@@ -1,7 +1,7 @@
 "use client"
 
 import Link from "next/link"
-import { useEffect, useMemo, useState, type ChangeEvent } from "react"
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react"
 import { useRouter } from "next/navigation"
 import { medusa } from "../../lib/medusa"
 import {
@@ -11,7 +11,9 @@ import {
   updateCartMetadata,
 } from "../../lib/medusa-cart"
 import { getStoredCartId } from "../../lib/cart-storage"
-import { calculateCartPhysicalSummary } from "../../lib/shipping-utils"
+import { calculateCartPhysicalSummary, buildShippingItems } from "../../lib/shipping-utils"
+import { fullRatePrice, moneyField } from "../../lib/b2b-shipping-details"
+import { commercialTermsForTotal, commercialDeclaredValue, SHIPPING_POLICY_VERSION, shippingInsuranceLabel, shippingRiskTerms, type ShippingInsuranceMode } from "../../lib/b2b-shipping-policy"
 import { calculateBogotaShipping } from "../../lib/bogota-distance-rate"
 import {
   buildNationalShippingPayload,
@@ -301,46 +303,8 @@ function getReadableNationalServiceName(service: {
   return `${carrier} ${normalizedService}`.trim()
 }
 
-function getItemWeightGrams(item: CartLineItem) {
-  const variantWeight = item.variant?.metadata?.weight_g
-  const metadataWeight = item.metadata?.weight_g
-  const raw = variantWeight ?? metadataWeight ?? 0
-  const parsed = Number(raw)
-
-  return Number.isFinite(parsed) ? parsed : 0
-}
-
-function getItemDimensions(item: CartLineItem) {
-  const metadata = item.variant?.metadata || item.metadata || {}
-
-  const length = Number(metadata.length_cm ?? 0)
-  const width = Number(metadata.width_cm ?? 0)
-  const height = Number(metadata.height_cm ?? 0)
-
-  return {
-    length_cm: Number.isFinite(length) ? length : 0,
-    width_cm: Number.isFinite(width) ? width : 0,
-    height_cm: Number.isFinite(height) ? height : 0,
-  }
-}
-
 function buildCartItemsForEnvia(items: CartLineItem[]) {
-  return items.map((item, index) => {
-    const dimensions = getItemDimensions(item)
-
-    return {
-      sku: item.id || `ITEM-${index + 1}`,
-      name: item.title || `Producto ${index + 1}`,
-      quantity: Number(item.quantity || 0),
-      weight_g: getItemWeightGrams(item),
-      length_cm: dimensions.length_cm,
-      width_cm: dimensions.width_cm,
-      height_cm: dimensions.height_cm,
-      unit_price: Number(item.unit_price || 0),
-      can_rotate: true,
-      ships_alone: false,
-    }
-  })
+  return buildShippingItems(items)
 }
 
 function getDeclaredValue(items: CartLineItem[]) {
@@ -376,6 +340,7 @@ function flattenQuoteServices(
     const services = extractNationalServices(quote.response)
 
     services.forEach((service, serviceIndex) => {
+      if (!service?.signedQuote || fullRatePrice(service) === null) return
       result.push({
         ...service,
         sourceCarrier: normalizeWhitespace(quote.carrier),
@@ -389,48 +354,19 @@ function flattenQuoteServices(
 }
 
 function getNationalServicePrice(service: NationalQuoteService) {
-  const candidates = [
-    service.totalPrice,
-    service.total_price,
-    service.price,
-    service.amount,
-    service.cost,
-    service.total,
-  ]
-
-  for (const candidate of candidates) {
-    const parsed = Number(candidate)
-    if (Number.isFinite(parsed) && parsed >= 0) return parsed
-  }
-
-  return 0
+  return fullRatePrice(service) ?? 0
 }
 
 function getNationalServiceBasePrice(service: NationalQuoteService) {
-  const candidates = [service.basePrice, service.base_price]
-
-  for (const candidate of candidates) {
-    const parsed = Number(candidate)
-    if (Number.isFinite(parsed) && parsed >= 0) return parsed
-  }
-
-  return 0
+  return moneyField(service.basePrice ?? service.base_price)
 }
 
 function getNationalServiceTax(service: NationalQuoteService) {
-  const candidates = [service.totalTax, service.total_tax]
-
-  for (const candidate of candidates) {
-    const parsed = Number(candidate)
-    if (Number.isFinite(parsed) && parsed >= 0) return parsed
-  }
-
-  return 0
+  return moneyField(service.totalTax ?? service.total_tax)
 }
 
 function getNationalServiceInsurance(service: NationalQuoteService) {
-  const parsed = Number(service.insurance)
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0
+  return moneyField(service.insurance)
 }
 
 function sortNationalServices(services: FlattenedNationalService[]) {
@@ -563,7 +499,9 @@ export default function CheckoutPage() {
   const [bogotaDurationText, setBogotaDurationText] = useState("")
   const [bogotaError, setBogotaError] = useState("")
 
+  const [insuranceMode, setInsuranceMode] = useState<ShippingInsuranceMode | null>(null)
   const [quotingNational, setQuotingNational] = useState(false)
+  const nationalQuoteRevision = useRef(0)
   const [nationalQuoteError, setNationalQuoteError] = useState("")
   const [nationalQuoteResponse, setNationalQuoteResponse] =
     useState<NationalQuoteResponse | null>(null)
@@ -664,25 +602,14 @@ export default function CheckoutPage() {
   }, [items])
 
   const declaredValue = useMemo(() => {
-    return getDeclaredValue(items)
-  }, [items])
+    return deliveryMode === "nacional" ? commercialDeclaredValue(totalPvp) : getDeclaredValue(items)
+  }, [items, deliveryMode, totalPvp])
 
   const cartPhysicalSummary = useMemo(() => {
     return calculateCartPhysicalSummary(items)
   }, [items])
 
-  const commercialTerms = useMemo(() => {
-    if (totalPvp >= 4000000) {
-      return { rate: 0.38, label: "Condición comercial 38%" }
-    }
-    if (totalPvp >= 2000000) {
-      return { rate: 0.35, label: "Condición comercial 35%" }
-    }
-    if (totalPvp >= 800000) {
-      return { rate: 0.32, label: "Condición comercial 32%" }
-    }
-    return { rate: 0, label: "Sin condición comercial por volumen" }
-  }, [totalPvp])
+  const commercialTerms = useMemo(() => commercialTermsForTotal(totalPvp), [totalPvp])
 
   const commercialValue = totalPvp * commercialTerms.rate
   const totalWithCommercialTerms = totalPvp - commercialValue
@@ -771,7 +698,7 @@ export default function CheckoutPage() {
       return (
         nationalServices.find(
           (service) => getServiceStableKey(service) === selectedNationalServiceKey
-        ) || nationalServices[0]
+        ) || null
       )
     }
 
@@ -795,13 +722,24 @@ export default function CheckoutPage() {
   const canContinueToPayment =
     (deliveryMode === "pickup" ||
       (deliveryMode === "bogota" && !!bogotaShipping) ||
-      (deliveryMode === "nacional" && !!bestNationalService)) &&
+      (deliveryMode === "nacional" && addressSaved && !quotingNational && !!bestNationalService?.signedQuote && bestNationalService.signedQuote.selection?.insurance_mode === insuranceMode && insuranceMode !== null)) &&
     orderConfirmed
 
   const handleChange = (
     e: ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>
   ) => {
     const { name, value } = e.target
+
+    if (deliveryMode === "nacional") {
+      nationalQuoteRevision.current++
+      setAddressSaved(false)
+      setOrderConfirmed(false)
+      setNationalQuoteResponse(null)
+      setSelectedNationalServiceKey("")
+      setNationalQuoteError("")
+      setQuotingNational(false)
+      setValidatingNationalAddress(false)
+    }
 
     setForm((prev) => ({
       ...prev,
@@ -810,6 +748,7 @@ export default function CheckoutPage() {
   }
 
   const resetDeliveryState = () => {
+    nationalQuoteRevision.current++
     setAddressSaved(false)
     setOrderConfirmed(false)
 
@@ -831,6 +770,7 @@ export default function CheckoutPage() {
   }
 
   const handleValidateNationalAddress = async () => {
+    const revision = ++nationalQuoteRevision.current
     try {
       const postalCode = normalizeWhitespace(form.postal_code)
 
@@ -840,6 +780,11 @@ export default function CheckoutPage() {
         return
       }
 
+      setAddressSaved(false)
+      setOrderConfirmed(false)
+      setNationalQuoteResponse(null)
+      setSelectedNationalServiceKey("")
+      setQuotingNational(false)
       setValidatingNationalAddress(true)
       setNationalAddressError("")
       setNationalAddressValidated(false)
@@ -860,6 +805,8 @@ export default function CheckoutPage() {
 
       const data =
         (await response.json().catch(() => null)) as NationalAddressValidationResponse | null
+
+      if (revision !== nationalQuoteRevision.current) return
 
       if (!response.ok || !data?.ok || !data.normalized) {
         setNationalAddressValidated(false)
@@ -888,10 +835,12 @@ export default function CheckoutPage() {
       setNationalAddressError("")
     } catch (error) {
       console.error(error)
-      setNationalAddressValidated(false)
-      setNationalAddressError("Ocurrió un error validando la dirección nacional.")
+      if (revision === nationalQuoteRevision.current) {
+        setNationalAddressValidated(false)
+        setNationalAddressError("Ocurrió un error validando la dirección nacional.")
+      }
     } finally {
-      setValidatingNationalAddress(false)
+      if (revision === nationalQuoteRevision.current) setValidatingNationalAddress(false)
     }
   }
 
@@ -928,6 +877,13 @@ export default function CheckoutPage() {
         }
       }
 
+      if (deliveryMode === "nacional") {
+        nationalQuoteRevision.current++
+        setNationalQuoteResponse(null)
+        setSelectedNationalServiceKey("")
+        setOrderConfirmed(false)
+        setQuotingNational(false)
+      }
       setSavingAddress(true)
 
       const shippingCity =
@@ -1007,6 +963,7 @@ export default function CheckoutPage() {
           payment_method: paymentMethod,
           checkout_retefuente_value: retefuenteValue,
           checkout_ica_value: icaValue,
+          selected_shipping_quote: null,
           checkout_review_confirmed: false,
         },
       })
@@ -1102,7 +1059,22 @@ export default function CheckoutPage() {
     }
   }
 
+  const handleInsuranceMode = (mode: ShippingInsuranceMode) => {
+    nationalQuoteRevision.current++
+    setInsuranceMode(mode)
+    setNationalQuoteResponse(null)
+    setSelectedNationalServiceKey("")
+    setNationalQuoteError("")
+    setQuotingNational(false)
+    setOrderConfirmed(false)
+  }
+
   const handleQuoteNationalShipping = async () => {
+    if (!insuranceMode) {
+      setNationalQuoteError("Selecciona primero la modalidad de aseguramiento.")
+      return
+    }
+    const revision = ++nationalQuoteRevision.current
     try {
       if (!addressSaved) {
         alert("Primero guarda los datos del pedido.")
@@ -1135,6 +1107,8 @@ export default function CheckoutPage() {
       setOrderConfirmed(false)
 
       const payload = {
+        cartId: cart?.id,
+        insuranceMode,
         destination: {
           name: `${normalizeWhitespace(form.first_name)} ${normalizeWhitespace(
             form.last_name
@@ -1161,7 +1135,7 @@ export default function CheckoutPage() {
       })
 
       const data = (await response.json()) as NationalQuoteResponse
-      setNationalQuoteResponse(data)
+      if (revision !== nationalQuoteRevision.current) return
 
       if (!response.ok || !data.ok) {
         setNationalQuoteError(
@@ -1170,6 +1144,11 @@ export default function CheckoutPage() {
         return
       }
 
+      if (data.insuranceMode !== insuranceMode) {
+        setNationalQuoteError("La respuesta no corresponde a la modalidad escogida. Vuelve a cotizar.")
+        return
+      }
+      setNationalQuoteResponse(data)
       const services = sortNationalServices(flattenQuoteServices(data.quotes))
 
       if (!services.length) {
@@ -1203,9 +1182,9 @@ export default function CheckoutPage() {
       )
     } catch (error) {
       console.error(error)
-      setNationalQuoteError("Ocurrió un error cotizando el envío nacional.")
+      if (revision === nationalQuoteRevision.current) setNationalQuoteError("Ocurrió un error cotizando el envío nacional.")
     } finally {
-      setQuotingNational(false)
+      if (revision === nationalQuoteRevision.current) setQuotingNational(false)
     }
   }
 
@@ -1271,6 +1250,17 @@ export default function CheckoutPage() {
       return
     }
 
+    if (deliveryMode === "nacional") {
+      const at = Date.parse(bestNationalService?.signedQuote?.selection?.quoted_at || "")
+      if (!Number.isFinite(at) || Date.now() - at > 2 * 60 * 60 * 1000) {
+        setNationalQuoteResponse(null)
+        setSelectedNationalServiceKey("")
+        setOrderConfirmed(false)
+        alert("La cotización venció. Cotiza nuevamente el envío nacional.")
+        return
+      }
+    }
+
     try {
       setSubmittingCheckout(true)
 
@@ -1310,6 +1300,11 @@ export default function CheckoutPage() {
             : deliveryMode === "bogota" && bogotaShipping
             ? bogotaShipping.finalPrice
             : 0,
+        selected_shipping_quote: deliveryMode === "nacional" ? bestNationalService?.signedQuote ?? null : null,
+        selected_shipping_terms_acceptance: deliveryMode === "nacional" && bestNationalService?.signedQuote ? {
+          quote_signature: bestNationalService.signedQuote.signature,
+          policy_version: SHIPPING_POLICY_VERSION,
+        } : null,
         checkout_review_confirmed: true,
         checkout_confirmed_at: new Date().toISOString(),
         checkout_total_pvp: totalPvp,
@@ -1823,7 +1818,7 @@ export default function CheckoutPage() {
                       <div className="mt-4 grid gap-4 md:grid-cols-2">
                         <div className="rounded-xl bg-white p-4">
                           <p className="text-xs uppercase tracking-[0.16em] text-slate-500">
-                            Valor declarado mercancía
+                            Valor comercial de la mercancía (B2B)
                           </p>
                           <p className="mt-1 text-lg font-bold text-slate-900">
                             {formatMoney(declaredValue, currency)}
@@ -1852,9 +1847,23 @@ export default function CheckoutPage() {
                       </div>
                     </div>
 
+                    <fieldset className="mt-4 rounded-2xl border border-slate-200 p-4">
+                      <legend className="px-2 text-sm font-semibold text-slate-900">Aseguramiento del envío</legend>
+                      <div className="space-y-3">
+                        <label className="flex items-start gap-3 text-sm text-slate-700">
+                          <input type="radio" name="insuranceMode" className="mt-1" checked={insuranceMode === "insurance"} onChange={() => handleInsuranceMode("insurance")} />
+                          <span><strong>Con aseguramiento (recomendado)</strong><br />Solicitar cobertura por el valor comercial de los juegos, sujeta a las condiciones de la transportadora.</span>
+                        </label>
+                        <label className="flex items-start gap-3 text-sm text-slate-700">
+                          <input type="radio" name="insuranceMode" className="mt-1" checked={insuranceMode === "sin_adicional"} onChange={() => handleInsuranceMode("sin_adicional")} />
+                          <span><strong>Sin aseguramiento adicional</strong><br />No solicitar cobertura adicional. Pueden existir coberturas básicas y cargos obligatorios; la recuperación ante pérdidas o daños puede ser limitada.</span>
+                        </label>
+                      </div>
+                      <p className="mt-3 text-xs text-slate-600">La mercancía conserva su valor comercial declarado en ambas opciones. El costo final depende del servicio cotizado.</p>
+                    </fieldset>
                     <button
                       onClick={handleQuoteNationalShipping}
-                      disabled={quotingNational}
+                      disabled={quotingNational || !insuranceMode}
                       className="mt-5 rounded-xl bg-slate-900 px-5 py-3 text-sm font-semibold text-white disabled:opacity-60"
                     >
                       {quotingNational
@@ -1875,6 +1884,9 @@ export default function CheckoutPage() {
                       <div className="mt-4 rounded-2xl border border-emerald-200 bg-emerald-50 p-5">
                         <p className="text-sm font-semibold uppercase tracking-[0.18em] text-emerald-700">
                           Servicios disponibles
+                        </p>
+                        <p className="mt-2 text-sm text-slate-600">
+                          Paquetes estimados: {nationalQuoteResponse?.packingSummary?.boxes_used || "—"}. Peso calculado de la mercancía; el embalaje final se verifica antes del despacho.
                         </p>
 
                         <div className="mt-4 space-y-3">
@@ -1936,9 +1948,9 @@ export default function CheckoutPage() {
                                     {deliveryDate && (
                                       <p>Fecha estimada: {deliveryDate}</p>
                                     )}
-                                    <p>Base: {formatMoney(basePrice, currency)}</p>
-                                    <p>Impuestos: {formatMoney(tax, currency)}</p>
-                                    <p>Seguro: {formatMoney(insurance, currency)}</p>
+                                    <p>Base: {basePrice === null ? "No informado" : formatMoney(basePrice, currency)}</p>
+                                    <p>Impuestos: {tax === null ? "No informado" : formatMoney(tax, currency)}</p>
+                                    <p>Cargo de aseguramiento informado: {insurance === null ? "No informado" : formatMoney(insurance, currency)}</p>
                                     <p>Moneda: {service.currency || currency}</p>
                                   </div>
                                 </div>
@@ -2160,6 +2172,10 @@ export default function CheckoutPage() {
                             : "Pendiente selección"}
                         </p>
                         <p>
+                          <span className="font-medium text-slate-900">Aseguramiento:</span>{" "}
+                          {insuranceMode ? shippingInsuranceLabel(insuranceMode) : "Pendiente selección"}
+                        </p>
+                        <p>
                           <span className="font-medium text-slate-900">Valor envío:</span>{" "}
                           {bestNationalService
                             ? formatMoney(getNationalServicePrice(bestNationalService), currency)
@@ -2258,6 +2274,11 @@ export default function CheckoutPage() {
                     <p className="mt-1">
                       Confirmo que revisé los productos, la entrega, la dirección, el método de pago y el valor final del pedido.
                     </p>
+                    {deliveryMode === "nacional" && insuranceMode && (
+                      <p className="mt-3 text-sm text-slate-700">
+                        <strong>Acepto expresamente la modalidad de aseguramiento seleccionada y las siguientes condiciones de envío:</strong> {shippingRiskTerms(insuranceMode)}
+                      </p>
+                    )}
                   </div>
                 </label>
               </div>
@@ -2345,7 +2366,7 @@ export default function CheckoutPage() {
                 <hr className="my-2 border-slate-200" />
 
                 <div className="flex items-center justify-between text-slate-600">
-                  <span>Valor declarado</span>
+                  <span>{deliveryMode === "nacional" ? "Valor comercial declarado" : "Valor declarado"}</span>
                   <span>{formatMoney(declaredValue, currency)}</span>
                 </div>
 
