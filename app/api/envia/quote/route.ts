@@ -1,20 +1,12 @@
 import { NextRequest, NextResponse } from "next/server"
 import { quoteWithEnvia } from "../../../../lib/envia/quote"
+import { medusa } from "../../../../lib/medusa"
+import { packOrder, packingResultToEnviaPackages, PackingError } from "../../../../lib/envia/packing"
+import { buildShippingItems } from "../../../../lib/shipping-utils"
+import { allocateCommercialDeclaredValues, isShippingInsuranceMode } from "../../../../lib/b2b-shipping-policy"
+import { SHIPPING_CART_FIELDS, destinationMatchesCart, signShippingRate } from "../../../../lib/b2b-shipping-server"
 
 type JsonObject = Record<string, any>
-
-type CartItemInput = {
-  sku?: string
-  name?: string
-  quantity?: number
-  weight_g?: number
-  length_cm?: number
-  width_cm?: number
-  height_cm?: number
-  unit_price?: number
-  can_rotate?: boolean
-  ships_alone?: boolean
-}
 
 type DestinationInput = {
   name?: string
@@ -37,110 +29,12 @@ function normalizeDigits(value: unknown) {
   return cleanString(value).replace(/[^\d]/g, "")
 }
 
-function toPositiveNumber(value: unknown, fallback = 0) {
-  const parsed = Number(value)
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
-}
-
 function parseBodyAsObject(body: unknown): JsonObject | null {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return null
   }
 
   return body as JsonObject
-}
-
-function buildPackedPackageFromCartItems(cartItems: CartItemInput[]) {
-  const normalizedItems = cartItems
-    .map((item, index) => {
-      const quantity = Math.max(1, Math.trunc(toPositiveNumber(item.quantity, 1)))
-      const weightG = toPositiveNumber(item.weight_g, 1)
-      const lengthCm = toPositiveNumber(item.length_cm, 1)
-      const widthCm = toPositiveNumber(item.width_cm, 1)
-      const heightCm = toPositiveNumber(item.height_cm, 1)
-      const unitPrice = toPositiveNumber(item.unit_price, 0)
-      const name = cleanString(item.name || item.sku || `Producto ${index + 1}`)
-
-      return {
-        sku: cleanString(item.sku || `ITEM-${index + 1}`),
-        name,
-        quantity,
-        weightG,
-        lengthCm,
-        widthCm,
-        heightCm,
-        unitPrice,
-        volumeCm3: lengthCm * widthCm * heightCm * quantity,
-      }
-    })
-    .filter((item) => item.quantity > 0)
-
-  if (!normalizedItems.length) {
-    return {
-      packages: [],
-      packingSummary: {
-        total_weight_g: 0,
-        total_declared_value: 0,
-        total_volume_cm3: 0,
-        boxes_used: 0,
-        items: [],
-      },
-    }
-  }
-
-  const totalWeightG = normalizedItems.reduce(
-    (acc, item) => acc + item.weightG * item.quantity,
-    0
-  )
-
-  const totalDeclaredValue = normalizedItems.reduce(
-    (acc, item) => acc + item.unitPrice * item.quantity,
-    0
-  )
-
-  const baseLength = Math.max(...normalizedItems.map((item) => item.lengthCm), 1)
-  const baseWidth = Math.max(...normalizedItems.map((item) => item.widthCm), 1)
-  const totalVolume = normalizedItems.reduce((acc, item) => acc + item.volumeCm3, 0)
-
-  const computedHeight = Math.max(
-    1,
-    Math.ceil(totalVolume / Math.max(baseLength * baseWidth, 1))
-  )
-
-  const contentLabel = normalizedItems
-    .slice(0, 3)
-    .map((item) => item.name)
-    .join(", ")
-    .slice(0, 60)
-
-  return {
-    packages: [
-      {
-        type: "box" as const,
-        content: contentLabel || "Pedido Movitec Games",
-        amount: 1,
-        declaredValue: totalDeclaredValue,
-        weight: Number((totalWeightG / 1000).toFixed(2)),
-        weightUnit: "KG" as const,
-        lengthUnit: "CM" as const,
-        dimensions: {
-          length: baseLength,
-          width: baseWidth,
-          height: computedHeight,
-        },
-      },
-    ],
-    packingSummary: {
-      total_weight_g: totalWeightG,
-      total_declared_value: totalDeclaredValue,
-      total_volume_cm3: totalVolume,
-      boxes_used: 1,
-      items: normalizedItems.map((item) => ({
-        sku: item.sku,
-        qty: item.quantity,
-      })),
-    },
-  }
 }
 
 export async function POST(req: NextRequest) {
@@ -158,10 +52,14 @@ export async function POST(req: NextRequest) {
       )
     }
 
+    const insuranceMode = parsed.insuranceMode
+    if (!isShippingInsuranceMode(insuranceMode)) return NextResponse.json({ok:false,error:"Selecciona la modalidad de aseguramiento antes de cotizar."},{status:400})
     const destination = parseBodyAsObject(parsed.destination)
-    const cartItems = Array.isArray(parsed.cartItems)
-      ? (parsed.cartItems as CartItemInput[])
-      : []
+    const cartId = cleanString(parsed.cartId)
+    if (!cartId) return NextResponse.json({ok:false,error:"No se recibio cartId."},{status:400})
+    const {cart} = await medusa.store.cart.retrieve(cartId,{fields: SHIPPING_CART_FIELDS} as any)
+    const cartItems = buildShippingItems((cart as any)?.items || [])
+    if (String(cart?.currency_code || "").toUpperCase() !== "COP") return NextResponse.json({ok:false,error:"Solo se admiten cotizaciones en COP."},{status:422})
 
     if (!destination) {
       return NextResponse.json(
@@ -214,6 +112,8 @@ export async function POST(req: NextRequest) {
       )
     }
 
+    if (normalizedDestination.country !== "CO") return NextResponse.json({ok:false,error:"La cotización nacional requiere un destino en Colombia."},{status:422})
+
     if (!normalizedDestination.cityCode) {
       return NextResponse.json(
         {
@@ -225,17 +125,12 @@ export async function POST(req: NextRequest) {
       )
     }
 
-    const packed = buildPackedPackageFromCartItems(cartItems)
-
-    if (!packed.packages.length) {
-      return NextResponse.json(
-        {
-          ok: false,
-          error: "No fue posible construir un paquete válido para cotizar.",
-        },
-        { status: 400 }
-      )
-    }
+    if (!destinationMatchesCart(normalizedDestination,cart)) return NextResponse.json({ok:false,error:"Guarda los datos de entrega antes de cotizar."},{status:422})
+    const result = packOrder(cartItems)
+    const declaredValues = allocateCommercialDeclaredValues(result.packages.map(p=>p.declared_value), cartItems.reduce((sum,item)=>sum+item.quantity*item.unit_price,0))
+    result.packages = result.packages.map((p,i)=>({...p,declared_value:declaredValues[i]}))
+    result.packing_summary.total_declared_value = declaredValues.reduce((a,b)=>a+b,0)
+    const packed = { packages: packingResultToEnviaPackages(result), packingSummary: result.packing_summary }
 
     const quoteResult = await quoteWithEnvia({
       destination: {
@@ -251,51 +146,23 @@ export async function POST(req: NextRequest) {
         cityCode: normalizedDestination.cityCode || "",
       },
       packages: packed.packages,
+      insuranceMode,
     })
 
     if (!quoteResult.ok) {
-      return NextResponse.json(
-        {
-          ok: false,
-          error: quoteResult.error || "Envía no devolvió cotizaciones válidas.",
-          response: [],
-          quotes: [],
-          failedQuotes: quoteResult.failedQuotes || [],
-          carriersTried: quoteResult.carriersTried || [],
-          addressValidation: quoteResult.addressValidation || null,
-          destinationStateLookup: quoteResult.destinationStateLookup || null,
-          originStateLookup: quoteResult.originStateLookup || null,
-          packingSummary: packed.packingSummary,
-          payload: {
-            destination: normalizedDestination,
-            packages: packed.packages,
-          },
-        },
-        { status: quoteResult.status || 400 }
-      )
+      return NextResponse.json({ok:false,error:quoteResult.error || "Envía no devolvió cotizaciones válidas.",packingSummary:packed.packingSummary},{status:422})
     }
-
-    return NextResponse.json(
-      {
-        ok: true,
-        error: null,
-        enviaStatus: 200,
-        response: quoteResult.response || [],
-        quotes: quoteResult.quotes || [],
-        failedQuotes: quoteResult.failedQuotes || [],
-        carriersTried: quoteResult.carriersTried || [],
-        addressValidation: quoteResult.addressValidation || null,
-        destinationStateLookup: quoteResult.destinationStateLookup || null,
-        originStateLookup: quoteResult.originStateLookup || null,
-        packingSummary: packed.packingSummary,
-        payload: {
-          destination: normalizedDestination,
-          packages: packed.packages,
-        },
-      },
-      { status: 200 }
-    )
+    const quotedAt = new Date().toISOString()
+    const packageDetails = result.packages.map(({ placements, ...pkg }) => pkg)
+    const quotes = (quoteResult.quotes || []).map(q => ({carrier:q.carrier,ok:true,status:q.status,response:(q.services||[]).flatMap(service=>{
+      const signedQuote = signShippingRate(cart,service,q.carrier,packageDetails,packed.packingSummary,quotedAt,insuranceMode)
+      if(!signedQuote)return []
+      return [{service:signedQuote.selection.service,carrier:q.carrier,serviceDescription:service.serviceDescription,carrierDescription:service.carrierDescription,totalPrice:signedQuote.selection.total_price,basePrice:signedQuote.selection.base_price,totalTax:signedQuote.selection.tax,insurance:signedQuote.selection.insurance,currency:"COP",deliveryEstimate:service.deliveryEstimate,deliveryDate:service.deliveryDate,signedQuote}]
+    })})).filter(q=>q.response.length)
+    if(!quotes.length)return NextResponse.json({ok:false,error:"No hay tarifas completas en COP para el pedido."},{status:422})
+    return NextResponse.json({ok:true,quotedAt,insuranceMode,enviaStatus:200,quotes,packingSummary:packed.packingSummary,payload:{packages:quoteResult.quotes?.[0]?.payload?.packages || packed.packages}},{status:200})
   } catch (error) {
+    if(error instanceof PackingError) return NextResponse.json({ok:false,error:error.message},{status:422})
     console.error("[ENVIA_QUOTE_ROUTE] unexpected error", error)
 
     return NextResponse.json(

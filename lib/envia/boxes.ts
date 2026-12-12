@@ -1,4 +1,4 @@
-export type BoxCode = "S" | "M" | "L"
+export type BoxCode = "S" | "M" | "L" | "XL"
 
 export type ShippingBox = {
   code: BoxCode
@@ -10,37 +10,27 @@ export type ShippingBox = {
   outer_height_cm: number
 }
 
-export const SHIPPING_BOXES: ShippingBox[] = [
-  {
-    code: "S",
-    inner_length_cm: 30,
-    inner_width_cm: 24,
-    inner_height_cm: 14,
-    outer_length_cm: 32,
-    outer_width_cm: 26,
-    outer_height_cm: 16,
-  },
-  {
-    code: "M",
-    inner_length_cm: 44,
-    inner_width_cm: 34,
-    inner_height_cm: 20,
-    outer_length_cm: 46,
-    outer_width_cm: 36,
-    outer_height_cm: 22,
-  },
-  {
-    code: "L",
-    inner_length_cm: 60,
-    inner_width_cm: 40,
-    inner_height_cm: 35,
-    outer_length_cm: 62,
-    outer_width_cm: 42,
-    outer_height_cm: 37,
-  },
+// Medidas exteriores suministradas por bodega. Interior estimado restando
+// 1 cm total por eje (paredes + holgura). Validar con embalaje fisico.
+export const BOX_CLEARANCE_CM = 1
+const outerBoxes: Array<[BoxCode, number, number, number]> = [
+  ["S", 23, 23, 17],
+  ["M", 36.6, 30.5, 25.5],
+  ["L", 39.7, 33.3, 32],
+  ["XL", 47, 31, 33],
 ]
+export const SHIPPING_BOXES: ShippingBox[] = outerBoxes.map(([code, l, w, h]) => ({
+  code,
+  inner_length_cm: l - BOX_CLEARANCE_CM,
+  inner_width_cm: w - BOX_CLEARANCE_CM,
+  inner_height_cm: h - BOX_CLEARANCE_CM,
+  outer_length_cm: l,
+  outer_width_cm: w,
+  outer_height_cm: h,
+}))
 
-export const BOX_USABLE_VOLUME_RATIO = 0.9
+// Las posiciones tridimensionales ya limitan el espacio utilizable.
+export const BOX_USABLE_VOLUME_RATIO = 1
 
 export function getBoxByCode(code: BoxCode): ShippingBox {
   const box = SHIPPING_BOXES.find((b) => b.code === code)

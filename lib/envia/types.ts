@@ -1,4 +1,4 @@
-export type BoxCode = "S" | "M" | "L"
+export type BoxCode = "S" | "M" | "L" | "XL"
 
 export type BoxDefinition = {
   code: BoxCode

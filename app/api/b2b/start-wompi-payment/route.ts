@@ -2,6 +2,7 @@ import { NextResponse } from "next/server"
 import Medusa from "@medusajs/js-sdk"
 import { createHash } from "crypto"
 import { supabaseAdmin } from "../../../../lib/supabase-admin"
+import { verifyShippingQuote, verifyShippingIncluded, sameShippingTerms, ShippingQuoteError } from "../../../../lib/b2b-shipping-server"
 
 const medusa = new Medusa({
   baseUrl: process.env.NEXT_PUBLIC_MEDUSA_BACKEND_URL!,
@@ -126,6 +127,20 @@ async function savePaymentIntent(params: {
         ? existingIntent.raw_json
         : {}
 
+    // No sustituir las condiciones de un intento previamente preparado.
+    const previousDelivery = previousRawJson.delivery
+    const nextDelivery = params.rawJson.delivery
+    if (previousDelivery?.shipping_version === 1 && (previousDelivery.mode === "nacional" || nextDelivery?.mode === "nacional")) {
+      if (["processing", "approved"].includes(String(existingIntent.status || "").toLowerCase())) {
+        throw new ShippingQuoteError("El intento Wompi ya está siendo procesado. Consulta el estado antes de iniciar otro pago.")
+      }
+      if (previousDelivery.mode !== nextDelivery.mode || !sameShippingTerms(previousDelivery.shipping_quote, nextDelivery.shipping_quote)) {
+        throw new ShippingQuoteError("Ya existe un intento Wompi con otras condiciones de entrega. Contacta a Movitec para revisar ese intento antes de realizar otro pago.")
+      }
+      params.rawJson.delivery = previousDelivery
+    } else if (previousDelivery?.shipping_version !== 1 && (previousDelivery?.mode === "nacional" || nextDelivery?.mode === "nacional")) {
+      throw new ShippingQuoteError("Existe un intento Wompi anterior al nuevo sistema de cotización. Contacta a Movitec antes de pagar nuevamente.")
+    }
     const { error: updateError } = await supabaseAdmin
       .from("b2b_wompi_payment_intents")
       .update({
@@ -260,6 +275,7 @@ export async function POST(req: Request) {
         0
     )
 
+    const shippingSelection = verifyShippingQuote(cart, metadata, shippingCost)
     const retefuenteValue = getNumber(
       metadata.checkout_retefuente_value ??
         metadata.retefuente_value ??
@@ -285,6 +301,8 @@ export async function POST(req: Request) {
           icaValue +
           paymentFee)
     )
+
+    verifyShippingIncluded(shippingSelection, finalTotal, totalWithCommercialTerms, retefuenteValue, icaValue, paymentFee)
 
     if (!(finalTotal > 0)) {
       return NextResponse.json(
@@ -350,6 +368,14 @@ export async function POST(req: Request) {
             metadata.selected_shipping_label
           ),
           selected_shipping_price: shippingCost,
+          shipping_selection: shippingSelection,
+          shipping_terms_acceptance: shippingSelection?.policy_version ? {
+            policy_version: shippingSelection.policy_version,
+            quote_signature: metadata.selected_shipping_terms_acceptance?.quote_signature,
+            accepted_recorded_at: new Date().toISOString(),
+          } : null,
+          shipping_quote: shippingSelection ? metadata.selected_shipping_quote : null,
+          shipping_version: 1,
         },
       },
     })
@@ -402,6 +428,7 @@ export async function POST(req: Request) {
       },
     })
   } catch (error) {
+    if (error instanceof ShippingQuoteError) return NextResponse.json({ok:false,error:error.message},{status:422})
     console.error(
       "[B2B_START_WOMPI_PAYMENT] unexpected error",
       error

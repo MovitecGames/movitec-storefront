@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server"
 import Medusa from "@medusajs/js-sdk"
 import { supabaseAdmin } from "../../../../lib/supabase-admin"
+import { verifyShippingQuote, verifyShippingIncluded, ShippingQuoteError } from "../../../../lib/b2b-shipping-server"
+import { buildShippingDetailsHtml, type ShippingSelection } from "../../../../lib/b2b-shipping-details"
 
 const medusa = new Medusa({
   baseUrl: process.env.NEXT_PUBLIC_MEDUSA_BACKEND_URL!,
@@ -76,6 +78,8 @@ function buildOrderEmailHtml(params: {
   totalFormatted: string
   deliveryMode: string
   shippingAddress: string
+  shippingSelection: ShippingSelection | null
+  internalShipping?: boolean
   summary: {
     total_pvp: number
     commercial_label: string
@@ -118,6 +122,7 @@ function buildOrderEmailHtml(params: {
       <p><strong>Total a pagar:</strong> ${params.totalFormatted}</p>
       <p><strong>Modalidad de entrega:</strong> ${params.deliveryMode}</p>
       <p><strong>Dirección / referencia:</strong> ${params.shippingAddress}</p>
+      ${buildShippingDetailsHtml(params.shippingSelection, params.internalShipping)}
 
       <h3 style="margin-top:24px;">Resumen financiero</h3>
       <table style="border-collapse:collapse;width:100%;">
@@ -331,6 +336,7 @@ export async function POST(req: Request) {
     const shippingCost = getNumber(
       metadata.checkout_shipping_cost ?? metadata.selected_shipping_price ?? 0
     )
+    const shippingSelection = verifyShippingQuote(cart, metadata, shippingCost)
     const paymentFee = getNumber(
       metadata.checkout_payment_fee ?? metadata.payment_fee_value ?? 0
     )
@@ -349,6 +355,8 @@ export async function POST(req: Request) {
           icaValue +
           paymentFee)
     )
+
+    verifyShippingIncluded(shippingSelection, finalTotal, totalWithCommercialTerms, retefuenteValue, icaValue, paymentFee)
 
     const optionsResponse = await medusa.store.fulfillment.listCartOptions({
       cart_id: cartId,
@@ -497,6 +505,12 @@ export async function POST(req: Request) {
         province: String(cart?.shipping_address?.province || ""),
         postal_code: String(cart?.shipping_address?.postal_code || ""),
         shipping_label: String(metadata.selected_shipping_label || ""),
+        shipping_selection: shippingSelection,
+        shipping_terms_acceptance: shippingSelection?.policy_version ? {
+          policy_version: shippingSelection.policy_version,
+          quote_signature: metadata.selected_shipping_terms_acceptance?.quote_signature,
+          accepted_recorded_at: new Date().toISOString(),
+        } : null,
       },
       items: (cart?.items || []).map((item: any) => ({
         title: String(item?.title || "Producto"),
@@ -567,6 +581,8 @@ export async function POST(req: Request) {
             ? "Entrega en Bogotá"
             : "Envío nacional",
         shippingAddress,
+        shippingSelection,
+        internalShipping: true,
         summary: summaryForEmail,
         items: itemsForEmail,
       })
@@ -586,6 +602,7 @@ export async function POST(req: Request) {
             ? "Entrega en Bogotá"
             : "Envío nacional",
         shippingAddress,
+        shippingSelection,
         summary: summaryForEmail,
         items: itemsForEmail,
       })
@@ -621,6 +638,7 @@ export async function POST(req: Request) {
       order: orderPayload,
     })
   } catch (error) {
+    if (error instanceof ShippingQuoteError) return NextResponse.json({ok:false,error:error.message},{status:422})
     console.error("[B2B_CONFIRM_BANK_ORDER] unexpected error", error)
 
     return NextResponse.json(
@@ -635,4 +653,3 @@ export async function POST(req: Request) {
     )
   }
 }
-
